@@ -1,0 +1,581 @@
+#!/usr/bin/env python3
+"""Build a complete retail PC Quake II asset pack from a PSX Quake II disc.
+
+Runs `q2psx-pcport` to convert textures (.wal), animated models (.md2 + .pcx),
+HUD/font/screen pics (.pcx), sprites (.sp2), sounds (.wav), music (.wav),
+cinematics (.cin), and Valve-220 map sources (.map), then compiles every retail
+.map into IBSP v38 .bsp via ericw-tools (`qbsp -q2bsp` -> `vis` -> `light`),
+validates every output binary against retail Quake II v3.20 limits, and writes
+`maps.lst`, `manifest/bsp_verify.csv`, and `README.txt`.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import csv
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+BASEQ2_GUESSES = [
+    Path(r"C:\Program Files (x86)\Steam\steamapps\common\Quake 2\baseq2"),
+    Path(r"C:\Program Files (x86)\Steam\steamapps\common\Quake II\baseq2"),
+    Path(r"C:\Program Files (x86)\Steam\steamapps\common\Quake 2\rerelease\baseq2"),
+    Path(r"C:\quake2\baseq2"),
+    Path("/usr/share/games/quake2/baseq2"),
+]
+
+TOOL_DIRS = [
+    Path(r"C:\_quake-env"),
+]
+
+# Retail Quake II v3.20 IBSP v38 hard limits (from qfiles.h)
+Q2_BSP_LIMITS = {
+    "models":      (13, 48, 1024),
+    "planes":      (1,  20, 65536),
+    "vertexes":    (2,  12, 65536),
+    "nodes":       (4,  28, 65536),
+    "texinfos":    (5,  76, 8192),
+    "faces":       (6,  20, 65536),
+    "leafs":       (8,  28, 65536),
+    "leaffaces":   (9,   2, 65536),
+    "leafbrushes": (10,  2, 65536),
+    "edges":       (11,  4, 128000),
+    "surfedges":   (12,  4, 256000),
+    "brushes":     (14, 12, 8192),
+    "brushsides":  (15,  4, 65536),
+    "areas":       (17,  8, 256),
+    "areaportals": (18,  8, 1024),
+}
+
+
+def find_pcport_exe() -> Path:
+    candidates = [
+        ROOT / "build-msvc" / "bin" / "Release" / "q2psx-pcport.exe",
+        ROOT / "build-msvc" / "bin" / "RelWithDebInfo" / "q2psx-pcport.exe",
+        ROOT / "build" / "bin" / "Release" / "q2psx-pcport.exe",
+        ROOT / "build" / "bin" / "q2psx-pcport.exe",
+        ROOT / "build" / "bin" / "q2psx-pcport",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    raise FileNotFoundError(
+        "q2psx-pcport binary not found; build target `q2psx-pcport` first"
+    )
+
+
+def find_baseq2(explicit: str | None) -> Path:
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return p.parent
+        if p.is_dir():
+            return p
+    for p in BASEQ2_GUESSES:
+        if (p / "pak0.pak").is_file():
+            return p
+    raise FileNotFoundError(
+        "Retail Quake II baseq2/pak0.pak not found; pass --baseq2 <dir>"
+    )
+
+
+def find_bsp_tool(name: str) -> Path | None:
+    hit = shutil.which(name)
+    if hit:
+        return Path(hit)
+    for d in TOOL_DIRS:
+        for ext in (".exe", ""):
+            cand = d / f"{name}{ext}"
+            if cand.is_file():
+                return cand
+    return None
+
+
+def verify_bsp(bsp_path: Path) -> dict:
+    data = bsp_path.read_bytes()
+    ident, version = struct.unpack_from("<4si", data, 0)
+    if ident != b"IBSP" or version != 38:
+        raise ValueError(f"{bsp_path.name}: bad header {ident!r} v{version}")
+    lumps = [struct.unpack_from("<ii", data, 8 + i * 8) for i in range(19)]
+    info = {
+        "name": bsp_path.stem,
+        "bytes": len(data),
+        "entdata": lumps[0][1],
+        "visdata": lumps[3][1],
+        "lightdata": lumps[7][1],
+        "overflows": [],
+    }
+    for k, (idx, stride, limit) in Q2_BSP_LIMITS.items():
+        cnt = lumps[idx][1] // stride
+        info[k] = cnt
+        if cnt > limit:
+            info["overflows"].append(f"{k}={cnt}>{limit}")
+    if info["entdata"] > 0x40000:
+        info["overflows"].append(f"entdata={info['entdata']}>{0x40000}")
+    if info["lightdata"] > 0x200000:
+        info["overflows"].append(f"lightdata={info['lightdata']}>{0x200000}")
+    if info["visdata"] <= 0:
+        info["overflows"].append("visdata=0 (leaked?)")
+    return info
+
+
+def compile_one_map(
+    map_path: Path,
+    outdir: Path,
+    baseq2: Path,
+    qbsp: Path,
+    vis: Path | None,
+    light: Path | None,
+    skip_light: bool,
+) -> tuple[str, bool, float, dict | None, str]:
+    t0 = time.monotonic()
+    stem = map_path.stem
+    bsp_path = outdir / "maps" / f"{stem}.bsp"
+    bsp_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. qbsp -q2bsp
+    cmd_bsp = [
+        str(qbsp), "-q2bsp", "-quiet", "-nolog",
+        "-gamedir", str(outdir),
+        "-basedir", str(baseq2),
+        str(map_path), str(bsp_path),
+    ]
+    r = subprocess.run(cmd_bsp, capture_output=True, text=True)
+    if r.returncode != 0 or not bsp_path.is_file():
+        return stem, False, time.monotonic() - t0, None, f"qbsp failed ({r.returncode}): {r.stdout[-400:]} {r.stderr[-400:]}"
+
+    # 2. vis
+    if vis is not None:
+        cmd_vis = [str(vis), "-quiet", "-nolog", str(bsp_path)]
+        rv = subprocess.run(cmd_vis, capture_output=True, text=True)
+        if rv.returncode != 0:
+            return stem, False, time.monotonic() - t0, None, f"vis failed ({rv.returncode}): {rv.stdout[-400:]}"
+
+    # 3. light
+    if light is not None and not skip_light:
+        cmd_lit = [
+            str(light), "-quiet", "-nolog",
+            "-gamedir", str(outdir),
+            "-basedir", str(baseq2),
+            str(bsp_path),
+        ]
+        rl = subprocess.run(cmd_lit, capture_output=True, text=True)
+        if rl.returncode != 0:
+            return stem, False, time.monotonic() - t0, None, f"light failed ({rl.returncode}): {rl.stdout[-400:]}"
+
+    # Clean up transient compiler sidecars in maps/
+    for suffix in (".prt", ".log", ".pts", ".texinfo.json"):
+        sidecar = bsp_path.with_suffix(suffix)
+        if sidecar.exists():
+            try:
+                sidecar.unlink()
+            except OSError:
+                pass
+        # ericw-tools writes `<stem>.texinfo.json` next to `.bsp`
+        sidecar2 = bsp_path.parent / f"{stem}{suffix}"
+        if sidecar2.exists():
+            try:
+                sidecar2.unlink()
+            except OSError:
+                pass
+
+    info = verify_bsp(bsp_path)
+    dt = time.monotonic() - t0
+    return stem, (len(info["overflows"]) == 0), dt, info, ""
+
+
+def verify_all_assets(outdir: Path) -> dict:
+    summary = {
+        "wal": 0, "wal_bad": 0,
+        "md2": 0, "md2_bad": 0, "md2_frames": 0, "md2_tris": 0,
+        "pcx": 0, "pcx_bad": 0,
+        "sp2": 0, "sp2_bad": 0,
+        "wav_sound": 0, "wav_music": 0, "wav_bad": 0,
+        "cin": 0, "cin_bad": 0,
+        "bsp": 0, "bsp_bad": 0,
+    }
+
+    for p in (outdir / "textures").rglob("*.wal"):
+        summary["wal"] += 1
+        d = p.read_bytes()
+        if len(d) < 100:
+            summary["wal_bad"] += 1
+            continue
+        w, h, o0, o1, o2, o3 = struct.unpack_from("<6I", d, 32)
+        expected = 100 + w * h + (w // 2) * (h // 2) + (w // 4) * (h // 4) + (w // 8) * (h // 8)
+        if w < 16 or h < 16 or (w % 16) or (h % 16) or len(d) != expected or o0 != 100:
+            summary["wal_bad"] += 1
+
+    for sub in ("models", "players"):
+        root = outdir / sub
+        if not root.is_dir():
+            continue
+        for p in root.rglob("*.md2"):
+            summary["md2"] += 1
+            d = p.read_bytes()
+            if len(d) < 68:
+                summary["md2_bad"] += 1
+                continue
+            hdr = struct.unpack_from("<17i", d, 0)
+            ident, ver, sw, sh, fsz, nsk, nxyz, nst, ntri, ngl, nfr = hdr[:11]
+            ofs_end = hdr[16]
+            if (ident != 0x32504449 or ver != 8 or ofs_end != len(d) or
+                    nxyz > 2048 or ntri > 4096 or nfr > 512 or nsk > 32 or nfr < 1):
+                summary["md2_bad"] += 1
+            else:
+                summary["md2_frames"] += nfr
+                summary["md2_tris"] += ntri
+                # Verify every referenced skin PCX exists and matches (sw, sh).
+                ofs_skins = hdr[11]
+                for si in range(nsk):
+                    raw_s = d[ofs_skins + si * 64 : ofs_skins + (si + 1) * 64]
+                    srel = raw_s.split(b"\0", 1)[0].decode("ascii", errors="ignore")
+                    sp = outdir / srel
+                    if not sp.is_file():
+                        summary["md2_bad"] += 1
+                        break
+                    sd = sp.read_bytes()
+                    xmin, ymin, xmax, ymax = struct.unpack_from("<4H", sd, 4)
+                    if (xmax - xmin + 1) != sw or (ymax - ymin + 1) != sh:
+                        summary["md2_bad"] += 1
+                        break
+
+    for p in outdir.rglob("*.pcx"):
+        summary["pcx"] += 1
+        d = p.read_bytes()
+        if len(d) < 128 + 769 or d[0] != 0x0A or d[1] != 5 or d[3] != 8 or d[-769] != 0x0C:
+            summary["pcx_bad"] += 1
+
+    if (outdir / "sprites").is_dir():
+        for p in (outdir / "sprites").rglob("*.sp2"):
+            summary["sp2"] += 1
+            d = p.read_bytes()
+            if len(d) < 12:
+                summary["sp2_bad"] += 1
+                continue
+            ident, ver, nf = struct.unpack_from("<4sii", d, 0)
+            if ident != b"IDS2" or ver != 2 or len(d) != 12 + nf * 80:
+                summary["sp2_bad"] += 1
+
+    for folder, key in (("sound", "wav_sound"), ("music", "wav_music")):
+        root = outdir / folder
+        if not root.is_dir():
+            continue
+        for p in root.rglob("*.wav"):
+            summary[key] += 1
+            with p.open("rb") as f:
+                h = f.read(44)
+            if len(h) < 44 or h[:4] != b"RIFF" or h[8:12] != b"WAVE":
+                summary["wav_bad"] += 1
+
+    if (outdir / "video").is_dir():
+        for p in (outdir / "video").glob("*.cin"):
+            summary["cin"] += 1
+            if not verify_cin_file(p):
+                summary["cin_bad"] += 1
+
+    if (outdir / "maps").is_dir():
+        for p in (outdir / "maps").glob("*.bsp"):
+            summary["bsp"] += 1
+            try:
+                info = verify_bsp(p)
+                if info["overflows"]:
+                    summary["bsp_bad"] += 1
+            except Exception:
+                summary["bsp_bad"] += 1
+
+    return summary
+
+
+def verify_cin_file(path: Path) -> bool:
+    """Decode frame 0 and check EOF sentinel of a retail Quake II .cin file."""
+    with path.open("rb") as f:
+        hdr = f.read(20)
+        if len(hdr) != 20:
+            return False
+        w, h, srate, swidth, schans = struct.unpack("<5i", hdr)
+        if w <= 0 or h <= 0 or srate != 22050 or swidth != 2 or schans != 2:
+            return False
+        huff = f.read(65536)
+        if len(huff) != 65536:
+            return False
+        # Build trees identically to cl_cin.c Huff1TableInit
+        hnodes = []
+        numhnodes = []
+        for prev in range(256):
+            counts = list(huff[prev * 256:(prev + 1) * 256]) + [0] * 256
+            used = [False] * 512
+            nodes = [[-1, -1] for _ in range(512)]
+            n = 256
+            while n < 511:
+                best, a = 99999999, -1
+                for i in range(n):
+                    if not used[i] and counts[i] and counts[i] < best:
+                        best, a = counts[i], i
+                if a == -1:
+                    break
+                used[a] = True
+                best, b = 99999999, -1
+                for i in range(n):
+                    if not used[i] and counts[i] and counts[i] < best:
+                        best, b = counts[i], i
+                if b == -1:
+                    break
+                used[b] = True
+                nodes[n][0] = a
+                nodes[n][1] = b
+                counts[n] = counts[a] + counts[b]
+                n += 1
+            hnodes.append(nodes)
+            numhnodes.append(n)
+        # Walk all frames verifying structure, and full-decode frame 0 & 10
+        fi = 0
+        while True:
+            raw_cmd = f.read(4)
+            if len(raw_cmd) < 4:
+                return False
+            cmd = struct.unpack("<i", raw_cmd)[0]
+            if cmd == 2:
+                return fi > 0
+            if cmd == 1:
+                if len(f.read(768)) != 768:
+                    return False
+            elif cmd != 0:
+                return False
+            clen = struct.unpack("<i", f.read(4))[0]
+            cdata = f.read(clen)
+            if len(cdata) != clen or clen < 4:
+                return False
+            outlen = struct.unpack("<i", cdata[:4])[0]
+            if outlen != w * h:
+                return False
+            if fi in (0, 10):
+                prev = 0
+                bitpos = 0
+                inpos = 0
+                curbyte = 0
+                inp = cdata[4:]
+                nodenum = numhnodes[0] - 1
+                idx = 0
+                while idx < outlen:
+                    if nodenum < 256:
+                        idx += 1
+                        prev = nodenum
+                        nodenum = numhnodes[prev] - 1
+                        continue
+                    if (bitpos & 7) == 0:
+                        if inpos >= len(inp):
+                            return False
+                        curbyte = inp[inpos]
+                        inpos += 1
+                    bit = (curbyte >> (bitpos & 7)) & 1
+                    bitpos += 1
+                    nodenum = hnodes[prev][nodenum][bit]
+            abytes = (((fi + 1) * srate // 14) - (fi * srate // 14)) * swidth * schans
+            if len(f.read(abytes)) != abytes:
+                return False
+            fi += 1
+
+
+def write_readme(outdir: Path, disc_path: Path, baseq2: Path, summary: dict,
+                 bsp_rows: list[dict]) -> None:
+    lines = [
+        "Quake II PSX -> Retail PC Quake II Asset Pack",
+        "=============================================",
+        "",
+        f"Generated from : {disc_path.name}",
+        f"Palette source : {baseq2 / 'pak0.pak'}",
+        "Produced by    : tools/q2psx-pcport + tools/build_pc_asset_port.py",
+        "",
+        "Directory layout (standard retail Quake II mod / baseq2 structure)",
+        "------------------------------------------------------------------",
+        f"  textures/<map>/*.wal      {summary['wal']:5d}  4-mip Quake II WAL textures (8bpp Q2 palette)",
+        f"  models/.../tris.md2       {summary['md2']:5d}  IDP2 v8 animated models ({summary['md2_frames']} frames, {summary['md2_tris']} tris)",
+        "  players/<name>/tris.md2          player models + 4 team skins + 32x32 _i.pcx icons",
+        f"  pics/*.pcx, pics/psx/     {summary['pcx']:5d}  all 8bpp RLE PCX files (conchars, HUD, skins, screens)",
+        f"  sprites/*.sp2             {summary['sp2']:5d}  IDS2 v2 sprites + PCX frames",
+        f"  sound/.../*.wav           {summary['wav_sound']:5d}  deduplicated 16-bit mono PCM SFX (prefers 22050 Hz)",
+        f"  music/*.wav               {summary['wav_music']:5d}  44100 Hz 16-bit stereo CD-XA & CD-DA soundtrack",
+        f"  video/*.cin               {summary['cin']:5d}  320x240 14 fps Huffman + 22050 Hz stereo cinematics",
+        f"  maps/*.bsp                {summary['bsp']:5d}  compiled retail IBSP v38 maps (qbsp -q2bsp + vis + light)",
+        "  maps/src/*.map                   Valve 220 map sources (plus maps/src/combined/ for split levels)",
+        "  maps.lst                         map rotation list for Quake II",
+        "  manifest/*.csv                   full PSX -> PC asset provenance tables",
+        "",
+        "How to load in retail PC Quake II (v3.20 / Yamagi / Q2Pro / Rerelease)",
+        "----------------------------------------------------------------------",
+        "1. Copy or symlink this folder as `<Quake2>/psx/` (next to `baseq2/`).",
+        "2. Launch Quake II with:  quake2.exe +set game psx",
+        "3. Open the console (~) and try:",
+        "     map base0          (or base1_z0, matrix1, thevat, tims, lab_z0, waste4, ...)",
+        "     cinematic ntro.cin (or end.cin, rogue.cin)",
+        "",
+        "Notes on retail compatibility",
+        "-----------------------------",
+        "- All .wal textures are multiples of 16 with 4 RGB-filtered mip levels in",
+        "  Quake II's 256-colour palette (index 255 preserved for PSX transparency).",
+        "- All .md2 models use IDP2 v8 with CW triangle winding, Quake II anorms,",
+        "  OpenGL glcmds strips, repacked per-model .pcx skin atlases, Block C/D",
+        "  animations at 10 Hz (<= 512 frames), and baked vmtables view-weapon clips.",
+        "- All .cin films are 320x240 letterboxed (preserving 4:3 framing), 14 fps,",
+        "  22050 Hz 16-bit stereo PCM, per-frame luminance-sorted 256-colour palettes,",
+        "  and Quake II conditional Huffman coding.",
+        "- Maps exceeding retail quake2.exe's 8192 brush / 65536 brushside limits are",
+        "  automatically split into retail-compliant per-zone .bsp maps (`<map>_z0`..)",
+        "  while preserving the full merged `.map` under `maps/src/combined/`.",
+        "",
+        f"Verification summary (0 bad expected across all categories)",
+        "-----------------------------------------------------------",
+        f"  WAL bad : {summary['wal_bad']}",
+        f"  MD2 bad : {summary['md2_bad']}",
+        f"  PCX bad : {summary['pcx_bad']}",
+        f"  SP2 bad : {summary['sp2_bad']}",
+        f"  WAV bad : {summary['wav_bad']}",
+        f"  CIN bad : {summary['cin_bad']}",
+        f"  BSP bad : {summary['bsp_bad']}",
+        "",
+        f"Compiled BSP maps ({len(bsp_rows)} total)",
+        "-----------------------------------------------------------",
+        f"  {'map':14s} {'brushes':>7s} {'sides':>7s} {'faces':>7s} {'planes':>7s} {'models':>6s} {'lightKB':>8s}",
+    ]
+    for r in sorted(bsp_rows, key=lambda x: x["name"]):
+        lines.append(
+            f"  {r['name']:14s} {r['brushes']:7d} {r['brushsides']:7d} "
+            f"{r['faces']:7d} {r['planes']:7d} {r['models']:6d} {r['lightdata']//1024:7d}K"
+        )
+    (outdir / "README.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--disc", default=str(ROOT / ".install" / "disc" / "game.cue"))
+    ap.add_argument("--out", default=str(ROOT / "pc-asset-port"))
+    ap.add_argument("--baseq2", default=None, help="Path to retail Quake II baseq2 directory")
+    ap.add_argument("--what", default="all", help="Subset passed to q2psx-pcport")
+    ap.add_argument("--map", default=None, help="Convert/compile only one map")
+    ap.add_argument("--skip-export", action="store_true", help="Skip q2psx-pcport, only compile maps & verify")
+    ap.add_argument("--skip-bsp", action="store_true", help="Skip BSP compilation")
+    ap.add_argument("--skip-light", action="store_true", help="Skip light pass (faster test)")
+    ap.add_argument("--jobs", type=int, default=max(1, min(6, (os.cpu_count() or 4) // 2)),
+                    help="Parallel BSP compile workers")
+    args = ap.parse_args()
+
+    disc_path = Path(args.disc).resolve()
+    outdir = Path(args.out).resolve()
+    baseq2 = find_baseq2(args.baseq2)
+    pal_pak = baseq2 / "pak0.pak"
+
+    if not args.skip_export:
+        exe = find_pcport_exe()
+        cmd = [
+            str(exe), str(disc_path), str(outdir),
+            "--palette", str(pal_pak),
+            "--what", args.what,
+        ]
+        if args.map:
+            cmd += ["--map", args.map]
+        print(f"=== Running {exe.name} ===", flush=True)
+        r = subprocess.run(cmd)
+        if r.returncode != 0:
+            return r.returncode
+
+    bsp_rows: list[dict] = []
+    if not args.skip_bsp and (args.what == "all" or "maps" in args.what):
+        qbsp = find_bsp_tool("qbsp")
+        vis = find_bsp_tool("vis")
+        light = find_bsp_tool("light")
+        if not qbsp:
+            print("WARNING: ericw-tools qbsp not found; skipping BSP compilation", file=sys.stderr)
+        else:
+            src_dir = outdir / "maps" / "src"
+            map_files = sorted(src_dir.glob("*.map"))
+            if args.map:
+                low = args.map.lower()
+                map_files = [p for p in map_files if p.stem == low or p.stem.startswith(low + "_z")]
+
+            print(f"=== Compiling {len(map_files)} maps to IBSP v38 ({args.jobs} workers) ===", flush=True)
+            failures = 0
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+                futs = {
+                    ex.submit(compile_one_map, mp, outdir, baseq2, qbsp, vis, light, args.skip_light): mp
+                    for mp in map_files
+                }
+                for done_i, fut in enumerate(concurrent.futures.as_completed(futs), 1):
+                    stem, ok, dt, info, err = fut.result()
+                    if ok and info:
+                        bsp_rows.append(info)
+                        print(
+                            f"  [{done_i:2d}/{len(map_files)}] {stem:12s} OK  "
+                            f"{info['brushes']:4d} br  {info['brushsides']:5d} bs  "
+                            f"{info['faces']:5d} fc  {info['lightdata']//1024:4d}KB lm  ({dt:.1f}s)",
+                            flush=True,
+                        )
+                    else:
+                        failures += 1
+                        ov = info["overflows"] if info else [err]
+                        print(f"  [{done_i:2d}/{len(map_files)}] {stem:12s} FAIL ({dt:.1f}s): {ov}",
+                              file=sys.stderr, flush=True)
+
+            # Write bsp_verify.csv and update maps.lst with every compiled BSP
+            man_dir = outdir / "manifest"
+            man_dir.mkdir(parents=True, exist_ok=True)
+            with (man_dir / "bsp_verify.csv").open("w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["map", "bytes", "models", "planes", "vertexes", "nodes",
+                            "texinfos", "faces", "leafs", "brushes", "brushsides",
+                            "lightdata", "visdata", "entdata", "overflows"])
+                for r in sorted(bsp_rows, key=lambda x: x["name"]):
+                    w.writerow([
+                        r["name"], r["bytes"], r["models"], r["planes"], r["vertexes"],
+                        r["nodes"], r["texinfos"], r["faces"], r["leafs"], r["brushes"],
+                        r["brushsides"], r["lightdata"], r["visdata"], r["entdata"],
+                        ";".join(r["overflows"]),
+                    ])
+
+            # Rewrite maps.lst from manifest/maps.csv matching actual compiled BSPs
+            display_by_stem = {}
+            maps_csv = man_dir / "maps.csv"
+            if maps_csv.is_file():
+                with maps_csv.open("r", encoding="utf-8") as f:
+                    for row in csv.DictReader(f):
+                        display_by_stem[row["map"]] = row["display"]
+            compiled_bsps = sorted((outdir / "maps").glob("*.bsp"))
+            with (outdir / "maps.lst").open("w", encoding="utf-8") as f:
+                for bsp in compiled_bsps:
+                    disp = display_by_stem.get(bsp.stem, bsp.stem)
+                    f.write(f'{bsp.stem} "{disp}"\n')
+
+            if failures:
+                print(f"\nWARNING: {failures} map(s) failed or exceeded retail limits!", file=sys.stderr)
+
+    print("\n=== Verifying all generated retail Quake II assets ===", flush=True)
+    summary = verify_all_assets(outdir)
+    if not bsp_rows and (outdir / "maps").is_dir():
+        for bp in sorted((outdir / "maps").glob("*.bsp")):
+            try:
+                bsp_rows.append(verify_bsp(bp))
+            except Exception:
+                pass
+    write_readme(outdir, disc_path, baseq2, summary, bsp_rows)
+
+    for k, v in summary.items():
+        print(f"  {k:14s}: {v}")
+    bad_total = (summary["wal_bad"] + summary["md2_bad"] + summary["pcx_bad"] +
+                 summary["sp2_bad"] + summary["wav_bad"] + summary["cin_bad"] +
+                 summary["bsp_bad"])
+    if bad_total > 0:
+        print(f"\nFAILED: {bad_total} invalid asset(s) detected!", file=sys.stderr)
+        return 1
+    print("\nALL RETAIL ASSETS VERIFIED OK!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

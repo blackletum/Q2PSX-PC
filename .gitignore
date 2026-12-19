@@ -84,6 +84,7 @@ __pycache__/
 # Extracted / working data. .tmp/ is where `q2psx-inspect export` writes, and
 # what it writes is decoded game data — the same rule as the block above.
 extracted/
+/pc-asset-port/
 dump/
 .tmp/
 *.log
