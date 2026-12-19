@@ -1284,7 +1284,10 @@ static bool export_one_model(const q2_model *m, const char *map_lower,
                      "frame01", m, NULL, false, NULL, NULL, 0.1f);
     }
 
-    /* Populate MD2 skin name table. For players, include all 4 team skins. */
+    /* Populate MD2 skin name table.
+     * - Players expose all 4 team skins (grunt, red, purple, aqua).
+     * - Retail Quake II m_soldier.c selects skinnum 0..5 across light/shotgun/ss
+     *   and their pain states; other retail monsters select skinnum 0..1 (pain). */
     memset(skins, 0, sizeof(skins));
     if (is_player) {
         static const char *const team_skins[4] = {
@@ -1293,6 +1296,10 @@ static bool export_one_model(const q2_model *m, const char *map_lower,
         for (i = 0; i < 4u; i++)
             snprintf(skins[num_skins++], MD2_SKIN_NAME_LEN, "%s/%s",
                      rel_dir, team_skins[i]);
+    } else if (strncmp(rel_dir, "models/monsters/", 16) == 0) {
+        for (i = 0; i < 6u; i++)
+            snprintf(skins[num_skins++], MD2_SKIN_NAME_LEN, "%s/%s",
+                     rel_dir, skin_name);
     } else {
         snprintf(skins[num_skins++], MD2_SKIN_NAME_LEN, "%s/%s",
                  rel_dir, skin_name);

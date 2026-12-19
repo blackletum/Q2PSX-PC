@@ -408,14 +408,16 @@ def write_readme(outdir: Path, disc_path: Path, baseq2: Path, summary: dict,
         "  maps/src/*.map                   Valve 220 map sources (plus maps/src/combined/ for split levels)",
         "  maps.lst                         map rotation list for Quake II",
         "  manifest/*.csv                   full PSX -> PC asset provenance tables",
+        "  q2psx/pak0.pak..pak2.pak         ready-to-drop retail PACK archives (core, video, music)",
         "",
-        "How to load in retail PC Quake II (v3.20 / Yamagi / Q2Pro / Rerelease)",
-        "----------------------------------------------------------------------",
-        "1. Copy or symlink this folder as `<Quake2>/psx/` (next to `baseq2/`).",
-        "2. Launch Quake II with:  quake2.exe +set game psx",
+        "How to load in retail PC Quake II (v3.20 / fnTech2 / Q2Pro / Yamagi)",
+        "--------------------------------------------------------------------",
+        "1. Copy or junction `q2psx/` into `<Quake2>/q2psx/` (next to `baseq2/`).",
+        "2. Launch retail Quake II:  quake2.exe +set game q2psx",
+        "   Or launch fnTech2:       fntech2.exe +set com_gameProfile q2 +set game q2psx",
         "3. Open the console (~) and try:",
         "     map base0          (or base1_z0, matrix1, thevat, tims, lab_z0, waste4, ...)",
-        "     cinematic ntro.cin (or end.cin, rogue.cin)",
+        "     map ntro.cin       (or map end.cin, map rogue.cin)",
         "",
         "Notes on retail compatibility",
         "-----------------------------",
@@ -453,6 +455,141 @@ def write_readme(outdir: Path, disc_path: Path, baseq2: Path, summary: dict,
     (outdir / "README.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+MAX_FILES_IN_PACK = 4096
+MAX_PAK_NAME = 55
+MAX_PAK_BYTES = 0x7FFFFFF0  # stay safely inside signed 32-bit offsets
+
+
+def write_pak(pak_path: Path, entries: list[tuple[str, Path]]) -> dict:
+    """Write a retail Quake II PACK archive and verify all v3.20 constraints."""
+    if not entries:
+        raise ValueError(f"{pak_path.name}: no entries to pack")
+    if len(entries) > MAX_FILES_IN_PACK:
+        raise ValueError(f"{pak_path.name}: {len(entries)} files > {MAX_FILES_IN_PACK} limit")
+
+    pak_path.parent.mkdir(parents=True, exist_ok=True)
+    dir_entries: list[tuple[bytes, int, int]] = []
+    with pak_path.open("wb") as fp:
+        fp.write(b"\x00" * 12)  # placeholder header
+        for rel, src in entries:
+            rel_low = rel.replace("\\", "/").lower()
+            name_bytes = rel_low.encode("ascii")
+            if len(name_bytes) > MAX_PAK_NAME:
+                raise ValueError(f"{pak_path.name}: path too long ({len(name_bytes)} > {MAX_PAK_NAME}): {rel_low}")
+            pos = fp.tell()
+            data = src.read_bytes()
+            fp.write(data)
+            end = fp.tell()
+            if end > MAX_PAK_BYTES:
+                raise ValueError(f"{pak_path.name}: exceeds 2 GiB signed PAK limit")
+            dir_entries.append((name_bytes.ljust(56, b"\x00"), pos, len(data)))
+
+        dir_ofs = fp.tell()
+        for name56, pos, length in dir_entries:
+            fp.write(struct.pack("<56sii", name56, pos, length))
+        dir_len = fp.tell() - dir_ofs
+        total_size = fp.tell()
+        if total_size > MAX_PAK_BYTES:
+            raise ValueError(f"{pak_path.name}: exceeds 2 GiB signed PAK limit")
+        fp.seek(0)
+        fp.write(struct.pack("<4sii", b"PACK", dir_ofs, dir_len))
+
+    return {
+        "name": pak_path.name,
+        "files": len(dir_entries),
+        "bytes": total_size,
+    }
+
+
+def verify_pak(pak_path: Path) -> tuple[int, int]:
+    """Validate PACK header, directory bounds, entry names, and v3.20 limits."""
+    fsize = pak_path.stat().st_size
+    if fsize < 12 or fsize > MAX_PAK_BYTES:
+        raise ValueError(f"{pak_path.name}: invalid size {fsize}")
+    with pak_path.open("rb") as fp:
+        ident, dir_ofs, dir_len = struct.unpack("<4sii", fp.read(12))
+        if ident != b"PACK" or dir_len <= 0 or (dir_len % 64) != 0:
+            raise ValueError(f"{pak_path.name}: bad PACK header")
+        if dir_ofs < 12 or dir_ofs + dir_len > fsize:
+            raise ValueError(f"{pak_path.name}: directory out of bounds")
+        nfiles = dir_len // 64
+        if nfiles > MAX_FILES_IN_PACK:
+            raise ValueError(f"{pak_path.name}: {nfiles} > MAX_FILES_IN_PACK")
+        fp.seek(dir_ofs)
+        raw_dir = fp.read(dir_len)
+        for i in range(nfiles):
+            name56, pos, length = struct.unpack_from("<56sii", raw_dir, i * 64)
+            if 0 not in name56:
+                raise ValueError(f"{pak_path.name}: non-NUL-terminated entry {i}")
+            if pos < 12 or length < 0 or pos + length > dir_ofs:
+                raise ValueError(f"{pak_path.name}: entry {i} out of bounds")
+    return nfiles, fsize
+
+
+def package_mod(outdir: Path, mod_name: str = "q2psx") -> list[dict]:
+    """Package runtime assets into retail Quake II pak0/pak1/pak2 archives."""
+    pkg_dir = outdir / mod_name
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+
+    core_entries: list[tuple[str, Path]] = []
+    cin_entries: list[tuple[str, Path]] = []
+    music_entries: list[tuple[str, Path]] = []
+
+    core_roots = ("textures", "models", "players", "pics", "sprites", "sound")
+    for sub in core_roots:
+        root = outdir / sub
+        if not root.is_dir():
+            continue
+        for p in sorted(root.rglob("*")):
+            if p.is_file():
+                core_entries.append((p.relative_to(outdir).as_posix(), p))
+
+    maps_dir = outdir / "maps"
+    if maps_dir.is_dir():
+        for p in sorted(maps_dir.glob("*.bsp")):
+            core_entries.append((p.relative_to(outdir).as_posix(), p))
+
+    maps_lst = outdir / "maps.lst"
+    if maps_lst.is_file():
+        core_entries.append(("maps.lst", maps_lst))
+        shutil.copy2(maps_lst, pkg_dir / "maps.lst")
+
+    vid_dir = outdir / "video"
+    if vid_dir.is_dir():
+        for p in sorted(vid_dir.glob("*.cin")):
+            cin_entries.append((p.relative_to(outdir).as_posix(), p))
+
+    mus_dir = outdir / "music"
+    if mus_dir.is_dir():
+        for p in sorted(mus_dir.rglob("*")):
+            if p.is_file():
+                music_entries.append((p.relative_to(outdir).as_posix(), p))
+
+    results: list[dict] = []
+    pak_idx = 0
+    for entries, label in (
+        (core_entries, "core assets + maps"),
+        (cin_entries, "cinematics"),
+        (music_entries, "music"),
+    ):
+        if not entries:
+            continue
+        pak_path = pkg_dir / f"pak{pak_idx}.pak"
+        info = write_pak(pak_path, entries)
+        nfiles, fsize = verify_pak(pak_path)
+        info["label"] = label
+        results.append(info)
+        print(f"  {pak_path.name:10s} OK  {nfiles:4d} files  {fsize / (1024 * 1024):6.1f} MB  ({label})",
+              flush=True)
+        pak_idx += 1
+
+    readme = outdir / "README.txt"
+    if readme.is_file():
+        shutil.copy2(readme, pkg_dir / "README.txt")
+
+    return results
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--disc", default=str(ROOT / ".install" / "disc" / "game.cue"))
@@ -463,6 +600,8 @@ def main() -> int:
     ap.add_argument("--skip-export", action="store_true", help="Skip q2psx-pcport, only compile maps & verify")
     ap.add_argument("--skip-bsp", action="store_true", help="Skip BSP compilation")
     ap.add_argument("--skip-light", action="store_true", help="Skip light pass (faster test)")
+    ap.add_argument("--no-package", action="store_true", help="Skip building pak0/pak1/pak2.pak mod archives")
+    ap.add_argument("--mod-name", default="q2psx", help="Packaged mod subfolder name under --out (default: q2psx)")
     ap.add_argument("--jobs", type=int, default=max(1, min(6, (os.cpu_count() or 4) // 2)),
                     help="Parallel BSP compile workers")
     args = ap.parse_args()
@@ -574,6 +713,10 @@ def main() -> int:
         print(f"\nFAILED: {bad_total} invalid asset(s) detected!", file=sys.stderr)
         return 1
     print("\nALL RETAIL ASSETS VERIFIED OK!")
+
+    if not args.no_package:
+        print(f"\n=== Packaging retail Quake II mod ({outdir / args.mod_name}) ===", flush=True)
+        package_mod(outdir, args.mod_name)
     return 0
 
 
