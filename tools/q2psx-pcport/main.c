@@ -21,6 +21,7 @@
 #include "ident.h"
 #include "leveltable.h"
 #include "pc_audio.h"
+#include "pc_bsplight.h"
 #include "pc_cin.h"
 #include "pc_maps.h"
 #include "pc_models.h"
@@ -117,8 +118,9 @@ static void usage(void)
             "options:\n"
             "  --palette <path>  Quake II pak0.pak, colormap.pcx, or 768-byte .lmp\n"
             "  --what <list>     all, or comma list of:\n"
-            "                    textures,models,pics,sounds,music,cinematics,maps\n"
-            "  --map <NAME>      convert only one map's textures/models/map\n");
+            "                    textures,models,pics,sounds,music,cinematics,maps,bake-light\n"
+            "  --map <NAME>      convert/bake only one map\n"
+            "  --light-scale <F> scale factor for PSX Gouraud -> BSP lightmap (default 1.0)\n");
 }
 
 int main(int argc, char **argv)
@@ -128,6 +130,8 @@ int main(int argc, char **argv)
     const char *pal_path = NULL;
     const char *what = "all";
     const char *only_map = NULL;
+    double light_scale = 1.0;
+    bool need_palette = true;
     disc *d = NULL;
     q2_build_id bid;
     const q2_build_id *id_ptr = NULL;
@@ -140,12 +144,14 @@ int main(int argc, char **argv)
     pc_audio_stats astats;
     pc_cin_stats cstats;
     pc_map_stats mapstats;
+    pc_bsplight_stats lstats;
 
     memset(&mstats, 0, sizeof(mstats));
     memset(&pstats, 0, sizeof(pstats));
     memset(&astats, 0, sizeof(astats));
     memset(&cstats, 0, sizeof(cstats));
     memset(&mapstats, 0, sizeof(mapstats));
+    memset(&lstats, 0, sizeof(lstats));
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--palette") == 0 && i + 1 < argc) {
@@ -154,6 +160,8 @@ int main(int argc, char **argv)
             what = argv[++i];
         } else if (strcmp(argv[i], "--map") == 0 && i + 1 < argc) {
             only_map = argv[++i];
+        } else if (strcmp(argv[i], "--light-scale") == 0 && i + 1 < argc) {
+            light_scale = atof(argv[++i]);
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage();
             return 0;
@@ -173,24 +181,27 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    if (!pal_path) {
-        size_t g;
-        for (g = 0; g < Q2PSX_ARRAY_COUNT(k_palette_guesses); g++) {
-            FILE *test = fopen(k_palette_guesses[g], "rb");
-            if (test) {
-                fclose(test);
-                pal_path = k_palette_guesses[g];
-                break;
+    need_palette = !(strcmp(what, "bake-light") == 0);
+    if (need_palette) {
+        if (!pal_path) {
+            size_t g;
+            for (g = 0; g < Q2PSX_ARRAY_COUNT(k_palette_guesses); g++) {
+                FILE *test = fopen(k_palette_guesses[g], "rb");
+                if (test) {
+                    fclose(test);
+                    pal_path = k_palette_guesses[g];
+                    break;
+                }
             }
         }
+        if (!pal_path || !pc_palette_load(&pal, pal_path)) {
+            fprintf(stderr, "q2psx-pcport: cannot load Quake II palette%s%s\n"
+                            "Pass --palette pointing at baseq2/pak0.pak or pics/colormap.pcx\n",
+                    pal_path ? ": " : "", pal_path ? pal_path : "");
+            return 1;
+        }
+        printf("palette : %s\n", pal_path);
     }
-    if (!pal_path || !pc_palette_load(&pal, pal_path)) {
-        fprintf(stderr, "q2psx-pcport: cannot load Quake II palette%s%s\n"
-                        "Pass --palette pointing at baseq2/pak0.pak or pics/colormap.pcx\n",
-                pal_path ? ": " : "", pal_path ? pal_path : "");
-        return 1;
-    }
-    printf("palette : %s\n", pal_path);
 
     rc = disc_open(&d, disc_path);
     if (rc != Q2_OK) {
@@ -313,6 +324,30 @@ int main(int argc, char **argv)
         printf("  total: %u .cin films (%u frames, %.1f MB)\n\n",
                (unsigned)cstats.films_written, (unsigned)cstats.total_frames,
                (double)cstats.total_bytes / (1024.0 * 1024.0));
+    }
+
+    /* 7. Bake PSX MapMod Gouraud lighting directly into compiled .bsp maps */
+    if (strstr(what, "bake-light") != NULL) {
+        int f, nf = disc_file_count(d);
+        printf("=== Baking PSX MapMod Gouraud Lightmaps (scale=%.3f) ===\n", light_scale);
+        for (f = 0; f < nf; f++) {
+            const disc_file *file = disc_file_at(d, f);
+            const char *base = strrchr(file->path, '/');
+            char map[32];
+            base = base ? base + 1 : file->path;
+            if (strcmp(base, "COMMON.DAT") != 0)
+                continue;
+            if (!extract_map_name(file->path, map, sizeof(map)))
+                continue;
+            if (only_map && !pc_ieq(map, only_map))
+                continue;
+            pc_bsplight_bake_map(d, map, outdir, light_scale, &lstats);
+        }
+        printf("  total: %u .bsp baked (%u failed), %u/%u faces lit, %.1f MB lighting, %.2f%% exact luxels\n\n",
+               (unsigned)lstats.bsps_baked, (unsigned)lstats.bsps_failed,
+               (unsigned)lstats.lit_faces, (unsigned)lstats.total_faces,
+               (double)lstats.total_light_bytes / (1024.0 * 1024.0),
+               lstats.total_luxels ? (100.0 * (double)lstats.exact_luxels / (double)lstats.total_luxels) : 100.0);
     }
 
     disc_close(d);

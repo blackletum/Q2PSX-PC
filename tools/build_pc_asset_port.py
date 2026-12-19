@@ -4,9 +4,11 @@
 Runs `q2psx-pcport` to convert textures (.wal), animated models (.md2 + .pcx),
 HUD/font/screen pics (.pcx), sprites (.sp2), sounds (.wav), music (.wav),
 cinematics (.cin), and Valve-220 map sources (.map), then compiles every retail
-.map into IBSP v38 .bsp via ericw-tools (`qbsp -q2bsp` -> `vis` -> `light`),
-validates every output binary against retail Quake II v3.20 limits, and writes
-`maps.lst`, `manifest/bsp_verify.csv`, and `README.txt`.
+.map into IBSP v38 .bsp via ericw-tools (`qbsp -q2bsp` -> `vis`), bakes the
+authentic PSX MapMod Gouraud vertex lighting directly into `LUMP_LIGHTING` via
+`q2psx-pcport --what bake-light`, validates every output binary against retail
+Quake II v3.20 limits, and writes `maps.lst`, `manifest/bsp_verify.csv`,
+`README.txt`, and `q2psx/pak0..pak2.pak`.
 """
 from __future__ import annotations
 
@@ -407,7 +409,7 @@ def write_readme(outdir: Path, disc_path: Path, baseq2: Path, summary: dict,
         f"  sound/.../*.wav           {summary['wav_sound']:5d}  deduplicated 16-bit mono PCM SFX (prefers 22050 Hz)",
         f"  music/*.wav               {summary['wav_music']:5d}  44100 Hz 16-bit stereo CD-XA & CD-DA soundtrack",
         f"  video/*.cin               {summary['cin']:5d}  320x240 14 fps Huffman + 22050 Hz stereo cinematics",
-        f"  maps/*.bsp                {summary['bsp']:5d}  compiled retail IBSP v38 maps (qbsp -q2bsp + vis + light)",
+        f"  maps/*.bsp                {summary['bsp']:5d}  compiled retail IBSP v38 maps (qbsp + vis + PSX Gouraud lightmaps)",
         "  maps/src/*.map                   Valve 220 map sources (plus maps/src/combined/ for split levels)",
         "  maps.lst                         map rotation list for Quake II",
         "  manifest/*.csv                   full PSX -> PC asset provenance tables",
@@ -432,6 +434,10 @@ def write_readme(outdir: Path, disc_path: Path, baseq2: Path, summary: dict,
         "- All .cin films are 320x240 letterboxed (preserving 4:3 framing), 14 fps,",
         "  22050 Hz 16-bit stereo PCM, per-frame luminance-sorted 256-colour palettes,",
         "  and Quake II conditional Huffman coding.",
+        "- Lightmaps are baked directly from PlayStation MapMod's offline Gouraud",
+        "  vertex RGB tables (matching the console's 0..255 -> 0..2x lighting scale,",
+        "  so fnTech2 default `gl_modulate 2` and retail `ref_gl` with `gl_modulate 2`",
+        "  reproduce the PSX lighting, colour gradients, and entity tinting).",
         "- Maps exceeding retail quake2.exe's 8192 brush / 65536 brushside limits are",
         "  automatically split into retail-compliant per-zone .bsp maps (`<map>_z0`..)",
         "  while preserving the full merged `.map` under `maps/src/combined/`.",
@@ -602,7 +608,11 @@ def main() -> int:
     ap.add_argument("--map", default=None, help="Convert/compile only one map")
     ap.add_argument("--skip-export", action="store_true", help="Skip q2psx-pcport, only compile maps & verify")
     ap.add_argument("--skip-bsp", action="store_true", help="Skip BSP compilation")
-    ap.add_argument("--skip-light", action="store_true", help="Skip light pass (faster test)")
+    ap.add_argument("--skip-light", action="store_true", help="Skip lightmap baking pass")
+    ap.add_argument("--q2-light", action="store_true",
+                    help="Use ericw-tools light.exe instead of authentic PSX MapMod Gouraud lightmaps")
+    ap.add_argument("--light-scale", type=float, default=1.0,
+                    help="Scale multiplier for PSX Gouraud -> BSP lightmap baking (default: 1.0)")
     ap.add_argument("--no-package", action="store_true", help="Skip building pak0/pak1/pak2.pak mod archives")
     ap.add_argument("--mod-name", default="q2psx", help="Packaged mod subfolder name under --out (default: q2psx)")
     ap.add_argument("--jobs", type=int, default=max(1, min(6, (os.cpu_count() or 4) // 2)),
@@ -644,9 +654,10 @@ def main() -> int:
 
             print(f"=== Compiling {len(map_files)} maps to IBSP v38 ({args.jobs} workers) ===", flush=True)
             failures = 0
+            use_ericw_light = args.q2_light and not args.skip_light
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
                 futs = {
-                    ex.submit(compile_one_map, mp, outdir, baseq2, qbsp, vis, light, args.skip_light): mp
+                    ex.submit(compile_one_map, mp, outdir, baseq2, qbsp, vis, light, not use_ericw_light): mp
                     for mp in map_files
                 }
                 for done_i, fut in enumerate(concurrent.futures.as_completed(futs), 1):
@@ -664,6 +675,33 @@ def main() -> int:
                         ov = info["overflows"] if info else [err]
                         print(f"  [{done_i:2d}/{len(map_files)}] {stem:12s} FAIL ({dt:.1f}s): {ov}",
                               file=sys.stderr, flush=True)
+
+            # Bake authentic PSX MapMod Gouraud lighting directly into LUMP_LIGHTING
+            if not args.skip_light and not args.q2_light:
+                exe = find_pcport_exe()
+                cmd_bake = [
+                    str(exe), str(disc_path), str(outdir),
+                    "--what", "bake-light",
+                    "--light-scale", f"{args.light_scale:.4f}",
+                ]
+                if args.map:
+                    cmd_bake += ["--map", args.map]
+                print(f"=== Baking PSX MapMod Gouraud lightmaps ({exe.name}) ===", flush=True)
+                rb = subprocess.run(cmd_bake)
+                if rb.returncode != 0:
+                    return rb.returncode
+                # Refresh verified BSP stats after lighting bake
+                refreshed: list[dict] = []
+                for row in bsp_rows:
+                    bp = outdir / "maps" / f"{row['name']}.bsp"
+                    if bp.is_file():
+                        info = verify_bsp(bp)
+                        refreshed.append(info)
+                        if info["overflows"]:
+                            failures += 1
+                            print(f"  POST-BAKE OVERFLOW {row['name']}: {info['overflows']}",
+                                  file=sys.stderr, flush=True)
+                bsp_rows = refreshed
 
             # Write bsp_verify.csv and update maps.lst with every compiled BSP
             man_dir = outdir / "manifest"

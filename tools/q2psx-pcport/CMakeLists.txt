@@ -7,6 +7,7 @@ add_executable(q2psx-pcport
     pc_audio.c
     pc_cin.c
     pc_maps.c
+    pc_bsplight.c
 )
 
 target_link_libraries(q2psx-pcport PRIVATE
