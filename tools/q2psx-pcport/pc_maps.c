@@ -98,6 +98,7 @@ typedef struct map_poly {
     u32    wal_w, wal_h;
     bool   can_tile;            /* raw_w == wal_w && raw_h == wal_h */
     u32    surf_flags;
+    u32    light_value;         /* SURF_LIGHT intensity (0 = non-emissive) */
     s32    mover_id;            /* -1 = worldspawn, >= 0 = mover group */
     char   texname[32];
     u64    merge_key;           /* fast coplanar/UV-compatibility key */
@@ -191,13 +192,14 @@ static void compute_valve220_uv(const v3 p[3], const double uv[3][2],
 
 static u64 compute_merge_key(const map_poly *mp)
 {
-    s32 key[6];
+    s32 key[7];
     key[0] = mp->mover_id;
     key[1] = (s32)mp->surf_flags;
     key[2] = (s32)floor(mp->normal.x * 64.0 + 0.5);
     key[3] = (s32)floor(mp->normal.y * 64.0 + 0.5);
     key[4] = (s32)floor(mp->normal.z * 64.0 + 0.5);
     key[5] = (s32)floor(mp->dist + 0.5);
+    key[6] = (s32)mp->light_value;
     return pc_fnv1a64(key, sizeof(key)) ^ pc_fnv1a64(mp->texname, strlen(mp->texname));
 }
 
@@ -219,7 +221,8 @@ static bool polys_uv_compatible(const map_poly *a, const map_poly *b)
 {
     if (a->merge_key != b->merge_key)
         return false;
-    if (a->mover_id != b->mover_id || a->surf_flags != b->surf_flags)
+    if (a->mover_id != b->mover_id || a->surf_flags != b->surf_flags ||
+        a->light_value != b->light_value)
         return false;
     if (strcmp(a->texname, b->texname) != 0)
         return false;
@@ -422,12 +425,13 @@ static void emit_extruded_brush(FILE *fp, const map_poly *mp, double thick,
     fmt_pt(s0, sizeof(s0), mp->pts[0]);
     fmt_pt(s1, sizeof(s1), mp->pts[1]);
     fmt_pt(s2, sizeof(s2), mp->pts[2]);
-    fprintf(fp, " %s %s %s %s [ %.5f %.5f %.5f %.3f ] [ %.5f %.5f %.5f %.3f ] 0 %.5f %.5f %u %u 0\n",
+    fprintf(fp, " %s %s %s %s [ %.5f %.5f %.5f %.3f ] [ %.5f %.5f %.5f %.3f ] 0 %.5f %.5f %u %u %u\n",
             s0, s1, s2, mp->texname,
             mp->u_axis.x, mp->u_axis.y, mp->u_axis.z, mp->u_off,
             mp->v_axis.x, mp->v_axis.y, mp->v_axis.z, mp->v_off,
             mp->u_scale, mp->v_scale,
-            (unsigned)front_cont, (unsigned)mp->surf_flags);
+            (unsigned)front_cont, (unsigned)mp->surf_flags,
+            (unsigned)mp->light_value);
 
     /* 2. Back hidden face (reversed -> outward normal = -N) */
     fmt_pt(s0, sizeof(s0), back[0]);
@@ -645,7 +649,8 @@ static u64 quad_geom_hash(const s32 pts[4][3])
 /* Add a planar triangle or quad to `polys` array. */
 static bool add_map_poly(map_poly **arr, u32 *count, u32 *cap,
                          const v3 *pts, const double uv[4][2], u32 npts,
-                         const pc_world_tex *wt, u32 surf_flags, s32 mover_id)
+                         const pc_world_tex *wt, u32 surf_flags,
+                         u32 light_value, s32 mover_id)
 {
     v3 n;
     double ln;
@@ -699,6 +704,7 @@ static bool add_map_poly(map_poly **arr, u32 *count, u32 *cap,
     mp->wal_h = wt->wal_h;
     mp->can_tile = (wt->raw_w == wt->wal_w && wt->raw_h == wt->wal_h);
     mp->surf_flags = surf_flags;
+    mp->light_value = light_value;
     mp->mover_id = mover_id;
     snprintf(mp->texname, sizeof(mp->texname), "%s", wt->texname);
 
@@ -1104,6 +1110,36 @@ static u32 export_map_slice(disc *d, const q2_build_id *id, const char *map,
                 if (poly.clut & 3u)
                     surf_flags |= PC_SURF_TRANS33;
 
+                /* Detect genuinely emissive PSX light fixtures / lava panels from
+                 * MapMod's baked Gouraud RGB (128 = 1.0x neutral, >=215 = bright
+                 * overbright glow) and emit SURF_LIGHT for real Q2 radiosity. */
+                {
+                    u32 light_value = 0;
+                    if (rec.rgb && mid < 0) {
+                        double max_sum = 0.0;
+                        u32 valid_c = 0;
+                        for (c = 0; c < 4u; c++) {
+                            if (poly.col[c] < rec.rgb_count) {
+                                const u8 *rgb = rec.rgb + (size_t)poly.col[c] * 3u;
+                                u8 mxv = rgb[0];
+                                if (rgb[1] > mxv) mxv = rgb[1];
+                                if (rgb[2] > mxv) mxv = rgb[2];
+                                max_sum += (double)mxv;
+                                valid_c++;
+                            }
+                        }
+                        if (valid_c == 4u) {
+                            double avg_mx = max_sum * 0.25;
+                            double area = 0.5 * (
+                                v3_len(v3_cross(v3_sub(qpts[1], qpts[0]), v3_sub(qpts[2], qpts[0]))) +
+                                v3_len(v3_cross(v3_sub(qpts[2], qpts[0]), v3_sub(qpts[3], qpts[0]))));
+                            if (avg_mx >= 225.0 && area > 16.0 && area <= 3072.0) {
+                                surf_flags |= PC_SURF_LIGHT;
+                                light_value = (u32)(140.0 + (avg_mx - 225.0) * 5.0);
+                            }
+                        }
+                    }
+
                 /* Check planarity of vertex 3 relative to plane(0,1,2). */
                 {
                     v3 n0 = v3_cross(v3_sub(qpts[2], qpts[0]), v3_sub(qpts[1], qpts[0]));
@@ -1136,7 +1172,7 @@ static u32 export_map_slice(disc *d, const q2_build_id *id, const char *map,
 
                     if (planar) {
                         add_map_poly(&polys, &poly_count, &poly_cap,
-                                     qpts, quv, 4u, wt, surf_flags, mid);
+                                     qpts, quv, 4u, wt, surf_flags, light_value, mid);
                     } else {
                         /* Split along PSX world fan diagonal (0,1,2) + (0,2,3). */
                         v3 t1[3] = { qpts[0], qpts[1], qpts[2] };
@@ -1154,10 +1190,11 @@ static u32 export_map_slice(disc *d, const q2_build_id *id, const char *map,
                             { 0, 0 }
                         };
                         add_map_poly(&polys, &poly_count, &poly_cap,
-                                     t1, u1a, 3u, wt, surf_flags, mid);
+                                     t1, u1a, 3u, wt, surf_flags, light_value, mid);
                         add_map_poly(&polys, &poly_count, &poly_cap,
-                                     t2, u2a, 3u, wt, surf_flags, mid);
+                                     t2, u2a, 3u, wt, surf_flags, light_value, mid);
                     }
+                }
                 }
             }
         }
@@ -1208,9 +1245,19 @@ static u32 export_map_slice(disc *d, const q2_build_id *id, const char *map,
     fprintf(fp, "\"message\" \"%s\"\n", display_name);
     fprintf(fp, "\"sky\" \"unit1_\"\n");
     fprintf(fp, "\"sounds\" \"%d\"\n", lead_track);
-    fprintf(fp, "\"_minlight\" \"28\"\n");
+    /* Quake II _minlight is on a 0.0..1.0 scale (NOT Quake 1's 0..255)!
+     * Keep a moody dark shadow floor while subtle Stroggos twilight sunlight /
+     * sky dome light illuminates open-air canyons and rooftops only. */
+    fprintf(fp, "\"_minlight\" \"0.14\"\n");
+    fprintf(fp, "\"_sunlight\" \"85\"\n");
+    fprintf(fp, "\"_sunlight_color\" \"0.88 0.70 0.92\"\n");
+    fprintf(fp, "\"_sun_mangle\" \"225 -65 0\"\n");
+    fprintf(fp, "\"_sun2\" \"45\"\n");
+    fprintf(fp, "\"_sun2_color\" \"0.48 0.40 0.70\"\n");
+    fprintf(fp, "\"_sun2_mangle\" \"45 -55 0\"\n");
 
-    /* Sealed outer sky box (6 structural brushes) so every map has 0 leaks. */
+    /* Sealed outer sky box (6 structural brushes) so every map has 0 leaks.
+     * Bottom brush uses opaque nodraw so sky light never leaks up through grates. */
     {
         double x0 = floor((mn[0] - 64.0) / 16.0) * 16.0;
         double y0 = floor((mn[1] - 64.0) / 16.0) * 16.0;
@@ -1227,7 +1274,7 @@ static u32 export_map_slice(disc *d, const q2_build_id *id, const char *map,
         if (y1 >  4048.0) y1 =  4048.0;
         if (z1 >  4048.0) z1 =  4048.0;
 
-        emit_box_brush(fp, x0, y0, z0 - T, x1, y1, z0, "common/sky", 0, PC_SURF_SKY);
+        emit_box_brush(fp, x0, y0, z0 - T, x1, y1, z0, "common/nodraw", 0, PC_SURF_NODRAW);
         emit_box_brush(fp, x0, y0, z1, x1, y1, z1 + T, "common/sky", 0, PC_SURF_SKY);
         emit_box_brush(fp, x0 - T, y0, z0 - T, x0, y1, z1 + T, "common/sky", 0, PC_SURF_SKY);
         emit_box_brush(fp, x1, y0, z0 - T, x1 + T, y1, z1 + T, "common/sky", 0, PC_SURF_SKY);
@@ -1393,6 +1440,37 @@ static u32 export_map_slice(disc *d, const q2_build_id *id, const char *map,
                     pos.z < mn[2] - 64.0 || pos.z > mx[2] + 64.0)
                     continue;
 
+                /* Nudge lights sitting flush inside an extruded 4-unit wall brush
+                 * slightly into the room so they never get swallowed by solid geometry. */
+                {
+                    u32 j;
+                    for (j = 0; j < poly_count; j++) {
+                        const map_poly *mp = &polys[j];
+                        double sd;
+                        double pmn[3] = { 1e9, 1e9, 1e9 }, pmx[3] = { -1e9, -1e9, -1e9 };
+                        u32 k;
+                        if (mp->merged || mp->mover_id >= 0)
+                            continue;
+                        sd = v3_dot(mp->normal, pos) - mp->dist;
+                        if (sd < -5.5 || sd > 3.0)
+                            continue;
+                        for (k = 0; k < mp->npts; k++) {
+                            if (mp->pts[k].x < pmn[0]) pmn[0] = mp->pts[k].x;
+                            if (mp->pts[k].x > pmx[0]) pmx[0] = mp->pts[k].x;
+                            if (mp->pts[k].y < pmn[1]) pmn[1] = mp->pts[k].y;
+                            if (mp->pts[k].y > pmx[1]) pmx[1] = mp->pts[k].y;
+                            if (mp->pts[k].z < pmn[2]) pmn[2] = mp->pts[k].z;
+                            if (mp->pts[k].z > pmx[2]) pmx[2] = mp->pts[k].z;
+                        }
+                        if (pos.x >= pmn[0] - 4.0 && pos.x <= pmx[0] + 4.0 &&
+                            pos.y >= pmn[1] - 4.0 && pos.y <= pmx[1] + 4.0 &&
+                            pos.z >= pmn[2] - 4.0 && pos.z <= pmx[2] + 4.0) {
+                            pos = v3_add(pos, v3_scale(mp->normal, 6.0 - sd));
+                            break;
+                        }
+                    }
+                }
+
                 r = (double)l.r / 255.0;
                 g = (double)l.g / 255.0;
                 b = (double)l.b / 255.0;
@@ -1401,18 +1479,22 @@ static u32 export_map_slice(disc *d, const q2_build_id *id, const char *map,
                 if (b > mx_c) mx_c = b;
                 if (mx_c < 0.05) {
                     r = g = b = 1.0;
+                    mx_c = 0.5;
                 } else {
                     r /= mx_c; g /= mx_c; b /= mx_c;
                 }
 
-                intensity = (double)l.radius * WORLD_SCALE_INV * 1.15;
-                if (intensity < 90.0) intensity = 90.0;
-                if (intensity > 550.0) intensity = 550.0;
+                /* Scale PSX finite-radius lights for Quake II inverse-square
+                 * radiosity (wait=0.85 keeps rich shadows without blowing out). */
+                intensity = (double)l.radius * WORLD_SCALE_INV * 1.65 * (0.45 + 0.55 * mx_c);
+                if (intensity < 100.0) intensity = 100.0;
+                if (intensity > 480.0) intensity = 480.0;
 
                 fprintf(fp, "{\n");
                 fprintf(fp, "\"classname\" \"light\"\n");
                 fprintf(fp, "\"origin\" \"%.0f %.0f %.0f\"\n", pos.x, pos.y, pos.z);
                 fprintf(fp, "\"light\" \"%.0f\"\n", intensity);
+                fprintf(fp, "\"wait\" \"0.85\"\n");
                 fprintf(fp, "\"_color\" \"%.3f %.3f %.3f\"\n", r, g, b);
                 fprintf(fp, "}\n");
                 n_lights++;

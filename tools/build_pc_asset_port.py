@@ -158,10 +158,13 @@ def compile_one_map(
         if rv.returncode != 0:
             return stem, False, time.monotonic() - t0, None, f"vis failed ({rv.returncode}): {rv.stdout[-400:]}"
 
-    # 3. light
+    # 3. light (2x2 supersampled Embree raytraced shadows + colored PSX point/sun lights)
     if light is not None and not skip_light:
         cmd_lit = [
             str(light), "-quiet", "-nolog",
+            "-threads", "2",
+            "-extra",
+            "-bounce", "0",
             "-gamedir", str(outdir),
             "-basedir", str(baseq2),
             str(bsp_path),
