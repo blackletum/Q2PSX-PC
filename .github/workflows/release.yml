@@ -78,6 +78,7 @@ jobs:
   # ---------------------------------------------------------------------------
   validate:
     name: Validate
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.resolve.outputs.version }}
@@ -160,6 +161,7 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     needs: validate
+    timeout-minutes: 180
     runs-on: ${{ matrix.os }}
     strategy:
       # One platform failing makes the release wrong, so stop the others rather
@@ -249,6 +251,8 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 14
+          compression-level: 0
           name: ${{ matrix.platform }}
           path: |
             dist/*.zip
@@ -265,6 +269,7 @@ jobs:
   publish:
     name: Publish
     needs: [validate, build]
+    timeout-minutes: 180
     runs-on: ubuntu-latest
     permissions:
       contents: write
